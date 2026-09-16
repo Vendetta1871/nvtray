@@ -1,12 +1,14 @@
 [package]
 name = "nvtray"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
+futures-util = { version = "0.3.32", default-features = false }
 ksni = "0.3.6"
 nvml-wrapper = "0.12.1"
 tokio = { version = "1.53.1", features = ["rt", "macros", "time"] }
+zbus = { version = "5.18.0", default-features = false, features = ["tokio"] }
 
 [profile.release]
 strip = true

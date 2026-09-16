@@ -367,11 +367,13 @@ dependencies = [
 
 [[package]]
 name = "nvtray"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
+ "futures-util",
  "ksni",
  "nvml-wrapper",
  "tokio",
+ "zbus",
 ]
 
 [[package]]

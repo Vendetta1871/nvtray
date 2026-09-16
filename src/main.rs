@@ -14,6 +14,8 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+mod theme;
+
 use std::time::Duration;
 
 use ksni::menu::StandardItem;
@@ -21,33 +23,44 @@ use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::Nvml;
 
+use theme::Theme;
+
 const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
-// NVIDIA green
+// NVIDIA green (on a dark panel / on a light panel)
 const GREEN_BORDER: (u8, u8, u8) = (0x72, 0xB9, 0x03);
-const GREEN_PIN: (u8, u8, u8) = (0xBE, 0xDC, 0x50);
-// Idle gray
-const GRAY_BORDER: (u8, u8, u8) = (0xC0, 0xC0, 0xC0);
-const GRAY_PIN: (u8, u8, u8) = (0xE0, 0xE0, 0xE0);
-const GRAY_CELL: (u8, u8, u8) = (0xAD, 0xAD, 0xAD);
-const DARK_FILL: (u8, u8, u8) = (0x2B, 0x2B, 0x2B);
+const GREEN_PIN_DARK: (u8, u8, u8) = (0xBE, 0xDC, 0x50);
+const GREEN_PIN_LIGHT: (u8, u8, u8) = (0x4E, 0x80, 0x02);
+// Idle chip on a dark panel: light gray frame over a dark die
+const GRAY_BORDER_DARK: (u8, u8, u8) = (0xC0, 0xC0, 0xC0);
+const GRAY_PIN_DARK: (u8, u8, u8) = (0xE0, 0xE0, 0xE0);
+const GRAY_CELL_DARK: (u8, u8, u8) = (0xAD, 0xAD, 0xAD);
+// ...and inverted on a light panel: dark frame over a light die
+const GRAY_BORDER_LIGHT: (u8, u8, u8) = (0x5A, 0x5A, 0x5A);
+const GRAY_PIN_LIGHT: (u8, u8, u8) = (0x3A, 0x3A, 0x3A);
+const GRAY_CELL_LIGHT: (u8, u8, u8) = (0x8E, 0x8E, 0x8E);
+const FILL_DARK: (u8, u8, u8) = (0x2B, 0x2B, 0x2B);
+const FILL_LIGHT: (u8, u8, u8) = (0xF2, 0xF2, 0xF2);
 // Active die gradient corners: TL pink, TR yellow, BL blue, BR green
 const GRAD_TL: (u8, u8, u8) = (0xE2, 0x5A, 0xAA);
 const GRAD_TR: (u8, u8, u8) = (0xF0, 0xC8, 0x3C);
 const GRAD_BL: (u8, u8, u8) = (0x6E, 0x6E, 0xE6);
 const GRAD_BR: (u8, u8, u8) = (0x46, 0xD7, 0x82);
+/// The gradient is dimmed a bit on a light die, where the pale corners
+/// (yellow in particular) would otherwise wash out against the fill.
+const GRAD_SHADE_LIGHT: f32 = 0.82;
 
 fn lerp(a: u8, b: u8, t: f32) -> u8 {
     (a as f32 + (b as f32 - a as f32) * t) as u8
 }
 
 /// Bilinear blend of the four gradient corners; u, v in [0, 1].
-fn grad(u: f32, v: f32) -> (u8, u8, u8) {
+fn grad(u: f32, v: f32, shade: f32) -> (u8, u8, u8) {
     let mix = |i: usize| {
         let get = |c: (u8, u8, u8)| [c.0, c.1, c.2][i];
         let top = lerp(get(GRAD_TL), get(GRAD_TR), u);
         let bot = lerp(get(GRAD_BL), get(GRAD_BR), u);
-        lerp(top, bot, v)
+        (lerp(top, bot, v) as f32 * shade) as u8
     };
     (mix(0), mix(1), mix(2))
 }
@@ -55,10 +68,23 @@ fn grad(u: f32, v: f32) -> (u8, u8, u8) {
 /// Draws the classic NVIDIA "GPU Activity" icon: a chip with a framed grid
 /// of small cells (rainbow gradient when active, gray when idle).
 /// Returns ARGB32 (network byte order) pixels.
-fn make_icon(size: i32, active: bool) -> Icon {
+fn make_icon(size: i32, active: bool, theme: Theme) -> Icon {
     let s = size as usize;
-    let border = if active { GREEN_BORDER } else { GRAY_BORDER };
-    let pin = if active { GREEN_PIN } else { GRAY_PIN };
+    let light = theme == Theme::Light;
+    let border = match (active, light) {
+        (true, _) => GREEN_BORDER,
+        (false, false) => GRAY_BORDER_DARK,
+        (false, true) => GRAY_BORDER_LIGHT,
+    };
+    let pin = match (active, light) {
+        (true, false) => GREEN_PIN_DARK,
+        (true, true) => GREEN_PIN_LIGHT,
+        (false, false) => GRAY_PIN_DARK,
+        (false, true) => GRAY_PIN_LIGHT,
+    };
+    let fill = if light { FILL_LIGHT } else { FILL_DARK };
+    let idle_cell = if light { GRAY_CELL_LIGHT } else { GRAY_CELL_DARK };
+    let shade = if light { GRAD_SHADE_LIGHT } else { 1.0 };
 
     let mut px = vec![0u8; s * s * 4];
     let mut set = |x: usize, y: usize, c: (u8, u8, u8)| {
@@ -75,7 +101,7 @@ fn make_icon(size: i32, active: bool) -> Icon {
             let c = if x == 0 || y == 0 || x == s - 1 || y == s - 1 {
                 border
             } else {
-                DARK_FILL
+                fill
             };
             set(x, y, c);
         }
@@ -106,9 +132,10 @@ fn make_icon(size: i32, active: bool) -> Icon {
                 grad(
                     c as f32 / (COLS - 1) as f32,
                     r as f32 / (ROWS - 1) as f32,
+                    shade,
                 )
             } else {
-                GRAY_CELL
+                idle_cell
             };
             for dy in 0..cell_sz {
                 for dx in 0..cell_sz {
@@ -126,6 +153,7 @@ struct GpuTray {
     vram: u32,
     temp: u32,
     active: bool,
+    theme: Theme,
 }
 
 /// Launches nvidia-settings detached, if it is installed.
@@ -157,7 +185,10 @@ impl Tray for GpuTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![make_icon(22, self.active), make_icon(16, self.active)]
+        vec![
+            make_icon(22, self.active, self.theme),
+            make_icon(16, self.active, self.theme),
+        ]
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -206,11 +237,15 @@ async fn wait_for_gpu() -> Nvml {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    theme::init().await;
+    tokio::spawn(theme::watch());
+
     loop {
         // No tray icon at all while there is no NVIDIA GPU in the system.
         let nvml = wait_for_gpu().await;
 
-        let tray = GpuTray { util: 0, vram: 0, temp: 0, active: false };
+        let tray =
+            GpuTray { util: 0, vram: 0, temp: 0, active: false, theme: theme::current() };
         let handle = match tray.spawn().await {
             Ok(h) => h,
             Err(e) => {
@@ -237,6 +272,7 @@ async fn main() {
                             t.vram = vram;
                             t.temp = temp;
                             t.active = util > 0;
+                            t.theme = theme::current();
                         })
                         .await;
                     tokio::time::sleep(POLL_INTERVAL).await;

@@ -22,7 +22,8 @@ Idle and active, on a dark and on a light panel.
   when you change the KDE color scheme
 - Tooltip shows GPU and memory-controller utilization
 - Left-clicking the icon opens `nvidia-settings` (when installed);
-  the right-click menu has "Open Settings" and "Quit"
+  the right-click menu has "Open Settings", "Safely Remove" and "Quit"
+- "Safely Remove" prepares an eGPU for hot unplug, like ejecting a USB drive
 - Single small static-ish binary (~3 MB)
 
 ## Build
@@ -33,6 +34,28 @@ cargo build --release
 
 The binary is `target/release/nvtray`. Just run it — no arguments,
 no configuration. Right-click the icon for a Quit entry.
+
+## Safely Remove
+
+Pulling a Thunderbolt eGPU while the NVIDIA driver still uses it can freeze
+the system, so "Safely Remove" in the right-click menu does the preparation
+first. nvtray closes its own NVML session and runs the
+`/usr/lib/nvtray/nvtray-eject` helper through `pkexec`. The helper:
+
+1. refuses if any process still holds an NVIDIA device node open (CUDA/NVML
+   programs, `nvtop`/`btop`, a compositor or Xwayland on the GPU's DRM node)
+   and lists those programs in a notification;
+2. stops `nvidia-persistenced` if it is running;
+3. unloads the NVIDIA kernel modules, which fails while anything inside the
+   kernel still uses them, so it is a final idle check;
+4. removes the GPU (all of its PCI functions) from the PCI bus.
+
+A "can be unplugged" notification then appears and the icon goes away. The
+modules load again on their own when the GPU is plugged back in. The polkit
+policy `io.github.vendetta1871.nvtray.eject` lets the active local user run
+the helper without a password; edit it (or add a polkit rule) to require
+one. To bring an ejected but still connected GPU back without replugging,
+run `echo 1 | sudo tee /sys/bus/pci/rescan`.
 
 ## Theme
 
@@ -51,6 +74,7 @@ KDE Plasma: System Settings → Autostart, or drop a desktop file into
 ## Dependencies
 
 - Runtime: NVIDIA proprietary driver (`libnvidia-ml.so.1`, `nvidia-utils` on Arch)
+- "Safely Remove": `polkit` (`pkexec`), `psmisc` (`fuser`), `kmod`
 - Build: Rust toolchain (`cargo`)
 
 ## License

@@ -1,0 +1,99 @@
+#!/bin/bash
+# nvtray-eject - prepare the NVIDIA GPU(s) for physical removal (eGPU hot unplug).
+# Runs as root (nvtray starts it through pkexec).
+#
+#  1. refuses if any process still has an NVIDIA device node open
+#     (CUDA/NVML clients, Xwayland/compositor on the GPU's DRM nodes, ...);
+#  2. stops nvidia-persistenced, which keeps the GPU open by design;
+#  3. unloads the NVIDIA kernel modules - this fails while anything inside the
+#     kernel still uses them, so it doubles as the final "is it idle" check;
+#  4. removes the GPU from the PCI bus, after which the cable can be pulled.
+#
+# The modules are loaded again automatically when an NVIDIA GPU is plugged in.
+#
+# Exit codes: 0 - removed, safe to unplug; 2 - GPU is busy (stdout lists the
+# users as "PID NAME" lines); 1 - any other error (message on stdout).
+
+set -u
+shopt -s nullglob
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+
+[ "$(id -u)" = 0 ] || { echo "nvtray-eject must run as root"; exit 1; }
+
+exec 9>/run/nvtray-eject.lock
+flock -n 9 || { echo "another removal is already in progress"; exit 1; }
+
+# All functions of every NVIDIA display controller (class 0x03xxxx): consumer
+# cards also carry HDMI audio / USB-C functions in the same slot.
+gpus=() devs=()
+for d in /sys/bus/pci/devices/*; do
+    [ "$(<"$d/vendor")" = 0x10de ] || continue
+    case "$(<"$d/class")" in
+        0x03*) gpus+=("${d##*/}") ;;
+    esac
+done
+[ ${#gpus[@]} -gt 0 ] || { echo "no NVIDIA GPU found"; exit 1; }
+for g in "${gpus[@]}"; do
+    for f in /sys/bus/pci/devices/"${g%.*}".*; do
+        devs+=("${f##*/}")
+    done
+done
+
+# Device nodes that keep the GPU busy: the NVIDIA character devices plus the
+# GPU's own DRM card/render nodes (the iGPU's nodes are left out).
+nodes=(/dev/nvidiactl /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia[0-9]*)
+for g in "${gpus[@]}"; do
+    for n in /sys/bus/pci/devices/"$g"/drm/*; do
+        [ -e "/dev/dri/${n##*/}" ] && nodes+=("/dev/dri/${n##*/}")
+    done
+done
+
+busy=()
+for n in "${nodes[@]}"; do
+    [ -e "$n" ] || continue
+    # fuser prints the PIDs on stdout (access letters go to stderr).
+    for pid in $(fuser "$n" 2>/dev/null); do
+        pid=${pid//[!0-9]/}
+        [ -n "$pid" ] && busy+=("$pid")
+    done
+done
+if [ ${#busy[@]} -gt 0 ]; then
+    for pid in $(printf '%s\n' "${busy[@]}" | sort -un); do
+        echo "$pid $(cat "/proc/$pid/comm" 2>/dev/null || echo '?')"
+    done
+    exit 2
+fi
+
+persistenced=0
+if systemctl -q is-active nvidia-persistenced.service; then
+    systemctl stop nvidia-persistenced.service && persistenced=1
+fi
+
+restore() {
+    modprobe -a nvidia nvidia_modeset nvidia_drm nvidia_uvm 2>/dev/null
+    [ $persistenced = 1 ] && systemctl start nvidia-persistenced.service
+}
+
+mods=()
+for m in nvidia_uvm nvidia_drm nvidia_modeset nvidia_peermem nvidia; do
+    [ -d "/sys/module/$m" ] && mods+=("$m")
+done
+if [ ${#mods[@]} -gt 0 ] && ! err=$(modprobe -r "${mods[@]}" 2>&1); then
+    restore
+    echo "the NVIDIA driver is still in use: $err"
+    exit 2
+fi
+
+# Remove the extra functions first, function 0 last.
+for ((i = ${#devs[@]} - 1; i >= 0; i--)); do
+    d=/sys/bus/pci/devices/${devs[i]}
+    [ -e "$d" ] || continue
+    if ! echo 1 > "$d/remove"; then
+        echo "failed to remove ${devs[i]} from the PCI bus"
+        exit 1
+    fi
+done
+
+logger -t nvtray-eject -- "removed ${devs[*]}; safe to unplug"
+echo "removed ${devs[*]}"
+exit 0

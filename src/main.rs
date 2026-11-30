@@ -14,6 +14,7 @@
 // You should have received a copy of the GNU General Public License along
 // with this program. If not, see <https://www.gnu.org/licenses/>.
 
+mod eject;
 mod theme;
 
 use std::time::Duration;
@@ -22,6 +23,7 @@ use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::Nvml;
+use tokio::sync::mpsc;
 
 use theme::Theme;
 
@@ -154,6 +156,9 @@ struct GpuTray {
     temp: u32,
     active: bool,
     theme: Theme,
+    /// Set while "Safely Remove" is running.
+    ejecting: bool,
+    eject_tx: mpsc::UnboundedSender<()>,
 }
 
 /// Launches nvidia-settings detached, if it is installed.
@@ -212,6 +217,17 @@ impl Tray for GpuTray {
             }
             .into(),
             StandardItem {
+                label: if self.ejecting { "Removing GPU…" } else { "Safely Remove" }.into(),
+                icon_name: "media-eject".into(),
+                enabled: !self.ejecting,
+                activate: Box::new(|t: &mut Self| {
+                    let _ = t.eject_tx.send(());
+                }),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(|_| std::process::exit(0)),
                 ..Default::default()
@@ -223,9 +239,26 @@ impl Tray for GpuTray {
 
 const REDETECT_INTERVAL: Duration = Duration::from_secs(3);
 
+/// Whether an NVIDIA display controller sits on the PCI bus. Checked before
+/// touching NVML, whose init would otherwise load the kernel module (via
+/// nvidia-modprobe) every few seconds while no GPU is connected.
+fn gpu_on_bus() -> bool {
+    let Ok(dir) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return true;
+    };
+    dir.flatten().any(|d| {
+        let read = |f| std::fs::read_to_string(d.path().join(f)).unwrap_or_default();
+        read("vendor").trim() == "0x10de" && read("class").starts_with("0x03")
+    })
+}
+
 /// Waits until an NVIDIA GPU shows up in the system.
 async fn wait_for_gpu() -> Nvml {
     loop {
+        if !gpu_on_bus() {
+            tokio::time::sleep(REDETECT_INTERVAL).await;
+            continue;
+        }
         if let Ok(nvml) = Nvml::init() {
             if nvml.device_by_index(0).is_ok() {
                 return nvml;
@@ -235,17 +268,64 @@ async fn wait_for_gpu() -> Nvml {
     }
 }
 
+/// Why polling stopped.
+enum Stop {
+    /// The GPU disappeared (unplugged, driver unloaded...).
+    Gone,
+    /// The user picked "Safely Remove".
+    Eject,
+}
+
+/// Refreshes the icon once per second until the GPU goes away or an eject
+/// is requested.
+async fn poll(nvml: &Nvml, handle: &ksni::Handle<GpuTray>, eject_rx: &mut mpsc::UnboundedReceiver<()>) -> Stop {
+    loop {
+        let stats = nvml.device_by_index(0).and_then(|d| {
+            let util = d.utilization_rates()?.gpu;
+            let mem = d.memory_info()?;
+            let vram = (mem.used.saturating_mul(100) / mem.total.max(1)) as u32;
+            let temp = d.temperature(TemperatureSensor::Gpu)?;
+            Ok((util, vram, temp as u32))
+        });
+        let Ok((util, vram, temp)) = stats else {
+            return Stop::Gone;
+        };
+        handle
+            .update(|t: &mut GpuTray| {
+                t.util = util;
+                t.vram = vram;
+                t.temp = temp;
+                t.active = util > 0;
+                t.theme = theme::current();
+            })
+            .await;
+        tokio::select! {
+            _ = tokio::time::sleep(POLL_INTERVAL) => {}
+            Some(()) = eject_rx.recv() => return Stop::Eject,
+        }
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     theme::init().await;
     tokio::spawn(theme::watch());
 
+    let (eject_tx, mut eject_rx) = mpsc::unbounded_channel();
+
     loop {
         // No tray icon at all while there is no NVIDIA GPU in the system.
-        let nvml = wait_for_gpu().await;
+        let mut nvml = wait_for_gpu().await;
 
-        let tray =
-            GpuTray { util: 0, vram: 0, temp: 0, active: false, theme: theme::current() };
+        let tray = GpuTray {
+            util: 0,
+            vram: 0,
+            temp: 0,
+            active: false,
+            theme: theme::current(),
+            ejecting: false,
+            eject_tx: eject_tx.clone(),
+        };
         let handle = match tray.spawn().await {
             Ok(h) => h,
             Err(e) => {
@@ -255,30 +335,19 @@ async fn main() {
             }
         };
 
-        // Poll until the GPU disappears (eGPU unplugged, driver unloaded...).
-        loop {
-            let stats = nvml.device_by_index(0).and_then(|d| {
-                let util = d.utilization_rates()?.gpu;
-                let mem = d.memory_info()?;
-                let vram = (mem.used.saturating_mul(100) / mem.total.max(1)) as u32;
-                let temp = d.temperature(TemperatureSensor::Gpu)?;
-                Ok((util, vram, temp as u32))
-            });
-            match stats {
-                Ok((util, vram, temp)) => {
-                    handle
-                        .update(|t: &mut GpuTray| {
-                            t.util = util;
-                            t.vram = vram;
-                            t.temp = temp;
-                            t.active = util > 0;
-                            t.theme = theme::current();
-                        })
-                        .await;
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                }
-                Err(_) => break,
+        while let Stop::Eject = poll(&nvml, &handle, &mut eject_rx).await {
+            handle.update(|t: &mut GpuTray| t.ejecting = true).await;
+            // Our own NVML session keeps /dev/nvidia* open: shut it down
+            // before asking the helper to take the GPU off the bus.
+            drop(nvml);
+            let removed = eject::run().await;
+            // Drop clicks that queued up while the helper was running.
+            while eject_rx.try_recv().is_ok() {}
+            if removed {
+                break;
             }
+            nvml = wait_for_gpu().await;
+            handle.update(|t: &mut GpuTray| t.ejecting = false).await;
         }
 
         // GPU is gone: remove the icon from the tray and re-detect.

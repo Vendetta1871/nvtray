@@ -3,7 +3,10 @@
 # Runs as root (nvtray starts it through pkexec).
 #
 #  1. refuses if any process still has an NVIDIA device node open
-#     (CUDA/NVML clients, Xwayland/compositor on the GPU's DRM nodes, ...);
+#     (CUDA/NVML clients, Xwayland/compositor on the GPU's DRM nodes, ...)
+#     or holds a dma-buf exported by nvidia-drm (frames of a program that
+#     rendered on the GPU, kept by the compositor, a game recorder, a
+#     screen-capture client, ...);
 #  2. stops nvidia-persistenced, which keeps the GPU open by design;
 #  3. unloads the NVIDIA kernel modules - this fails while anything inside the
 #     kernel still uses them, so it doubles as the final "is it idle" check;
@@ -48,19 +51,50 @@ for g in "${gpus[@]}"; do
     done
 done
 
-busy=()
-for n in "${nodes[@]}"; do
-    [ -e "$n" ] || continue
-    # fuser prints the PIDs on stdout (access letters go to stderr).
-    for pid in $(fuser "$n" 2>/dev/null); do
-        pid=${pid//[!0-9]/}
-        [ -n "$pid" ] && busy+=("$pid")
+# Inodes of the dma-bufs exported by nvidia-drm. nvidia-drm exports through
+# drm_gem_prime_export(), which names the exporter just "drm"; every such
+# buffer pins the nvidia_drm module, and its holders never show up in the
+# device-node check because a dma-buf is an anonymous file.
+nv_dmabufs() {
+    local f=/sys/kernel/debug/dma_buf/bufinfo
+    [ -r "$f" ] || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+    awk 'NF >= 6 && ($5 == "drm" || $5 ~ /nvidia/) && $6 ~ /^[0-9]+$/ { print $6 + 0 }' "$f" 2>/dev/null
+}
+
+# Prints "PID NAME" for every process that keeps the GPU busy.
+find_users() {
+    local n pid fd ino pids=()
+    for n in "${nodes[@]}"; do
+        [ -e "$n" ] || continue
+        # fuser prints the PIDs on stdout (access letters go to stderr).
+        for pid in $(fuser "$n" 2>/dev/null); do
+            pid=${pid//[!0-9]/}
+            [ -n "$pid" ] && pids+=("$pid")
+        done
     done
-done
-if [ ${#busy[@]} -gt 0 ]; then
-    for pid in $(printf '%s\n' "${busy[@]}" | sort -un); do
+    local -A bufs=()
+    for ino in $(nv_dmabufs); do bufs[$ino]=1; done
+    if [ ${#bufs[@]} -gt 0 ]; then
+        # dma-buf file descriptors ("/proc/PID/fd/N INODE")...
+        while read -r fd ino; do
+            [ -n "${bufs[$ino]-}" ] && pid=${fd#/proc/} && pids+=("${pid%%/*}")
+        done < <(find /proc/[0-9]*/fd -mindepth 1 -maxdepth 1 -lname /dmabuf: -print0 2>/dev/null |
+                 xargs -0 -r stat -L -c '%n %i' 2>/dev/null)
+        # ...and dma-bufs that are only mmap()ed (field 5 of maps is the inode).
+        while IFS=: read -r f line; do
+            read -r _ _ _ _ ino _ <<< "$line"
+            [ -n "${bufs[$ino]-}" ] && pid=${f#/proc/} && pids+=("${pid%%/*}")
+        done < <(grep -F dmabuf /proc/[0-9]*/maps 2>/dev/null)
+    fi
+    [ ${#pids[@]} -gt 0 ] || return 0
+    for pid in $(printf '%s\n' "${pids[@]}" | sort -un); do
         echo "$pid $(cat "/proc/$pid/comm" 2>/dev/null || echo '?')"
     done
+}
+
+users=$(find_users)
+if [ -n "$users" ]; then
+    echo "$users"
     exit 2
 fi
 
@@ -78,9 +112,29 @@ mods=()
 for m in nvidia_uvm nvidia_drm nvidia_modeset nvidia_peermem nvidia; do
     [ -d "/sys/module/$m" ] && mods+=("$m")
 done
-if [ ${#mods[@]} -gt 0 ] && ! err=$(modprobe -r "${mods[@]}" 2>&1); then
+# A program that has just exited may still be releasing its buffers, so give
+# the unload a few tries before giving up.
+unloaded=1
+if [ ${#mods[@]} -gt 0 ]; then
+    unloaded=0
+    for try in 1 2 3; do
+        err=$(modprobe -r "${mods[@]}" 2>&1) && { unloaded=1; break; }
+        sleep 1
+    done
+fi
+if [ $unloaded = 0 ]; then
     restore
-    echo "the NVIDIA driver is still in use: $err"
+    users=$(find_users)
+    if [ -n "$users" ]; then
+        echo "$users"
+    else
+        n=$(nv_dmabufs | wc -l)
+        if [ "$n" -gt 0 ]; then
+            echo "the NVIDIA driver is still in use: $n GPU buffer(s) are held inside the kernel, most likely by the compositor (try closing the programs that ran on the GPU)"
+        else
+            echo "the NVIDIA driver is still in use: $err"
+        fi
+    fi
     exit 2
 fi
 

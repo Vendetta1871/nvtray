@@ -44,10 +44,13 @@ first. nvtray closes its own NVML session and runs the
 
 1. refuses if any process still holds an NVIDIA device node open (CUDA/NVML
    programs, `nvtop`/`btop`, a compositor or Xwayland on the GPU's DRM node)
-   and lists those programs in a notification;
+   or a buffer exported by the GPU (frames of a game that ran on it, kept by
+   the compositor, Steam game recording or a screen-capture client), and
+   lists those programs in a notification;
 2. stops `nvidia-persistenced` if it is running;
 3. unloads the NVIDIA kernel modules, which fails while anything inside the
-   kernel still uses them, so it is a final idle check;
+   kernel still uses them, so it is a final idle check (retried for a few
+   seconds while a program that has just exited releases its buffers);
 4. removes the GPU (all of its PCI functions) from the PCI bus.
 
 A "can be unplugged" notification then appears and the icon goes away. The
